@@ -69,6 +69,33 @@ async function decryptBuffer(encrypted: Uint8Array, key: CryptoKey): Promise<Arr
   return crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
 }
 
+function safeBigInt(value: unknown): bigint {
+  if (typeof value === 'bigint') return value >= 0n ? value : 0n;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return BigInt(Math.floor(value));
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    try {
+      const parsed = BigInt(value.trim());
+      return parsed >= 0n ? parsed : 0n;
+    } catch {
+      return 0n;
+    }
+  }
+  if (value && typeof (value as { toString?: () => string }).toString === 'function') {
+    const str = (value as { toString: () => string }).toString();
+    if (str && str !== '[object Object]') {
+      try {
+        const parsed = BigInt(str);
+        return parsed >= 0n ? parsed : 0n;
+      } catch {
+        return 0n;
+      }
+    }
+  }
+  return 0n;
+}
+
 // ===================== TRADUÇÕES COMPLETAS (12 IDIOMAS) =====================
 const translations: Record<string, any> = {
   pt: {
@@ -935,7 +962,8 @@ export default function App() {
     const [year, month, day] = dateInput.split('-').map(Number);
     const [hours, minutes] = timeInput.split(':').map(Number);
     if (!year || !month || !day || Number.isNaN(hours) || Number.isNaN(minutes)) return 0;
-    return Math.floor(Date.UTC(year, month - 1, day, hours, minutes, 0) / 1000);
+    const localDate = new Date(year, month - 1, day, hours, minutes, 0);
+    return Number.isNaN(localDate.getTime()) ? 0 : Math.floor(localDate.getTime() / 1000);
   }, [dateInput, timeInput]);
 
   const isDateValid = selectedTimestamp > nowTimestamp;
@@ -946,8 +974,12 @@ export default function App() {
       ? '0x0000000000000000000000000000000000000000'
       : receptorInput.trim();
 
-  // Contract reads
-  const { data: taxaCalculada, isLoading: isFeeLoading } = useReadContract({
+  // Contract reads (Taxa + Bot Bounty + Rewon Treasury na Base)
+  const {
+    data: taxaCalculada,
+    isLoading: isFeeLoading,
+    isError: isFeeError,
+  } = useReadContract({
     address: HERANCA_DIGITAL_ADDRESS as `0x${string}`,
     abi: HERANCA_DIGITAL_ABI,
     functionName: 'calcularTaxaRegistroTotal' as any,
@@ -955,7 +987,11 @@ export default function App() {
     query: { enabled: Boolean(dateInput && timeInput) },
   });
 
-  const { data: bountyCalculado } = useReadContract({
+  const {
+    data: bountyCalculado,
+    isLoading: isBountyLoading,
+    isError: isBountyError,
+  } = useReadContract({
     address: HERANCA_DIGITAL_ADDRESS as `0x${string}`,
     abi: HERANCA_DIGITAL_ABI,
     functionName: 'calcularBountyAlerta' as any,
@@ -1099,12 +1135,13 @@ export default function App() {
         const encryptedBytes = await encryptBuffer(arrayBuffer, encryptionKey);
 
         const rawPrice = await irysUploader.getPrice(encryptedBytes.length);
-        const priceBigInt = BigInt(rawPrice.toString());
+        const priceBigInt = safeBigInt(rawPrice);
         totalCostBigInt += priceBigInt;
 
         const rawBalance = await irysUploader.getBalance();
-        if (BigInt(rawBalance.toString()) < priceBigInt) {
-          await irysUploader.fund(priceBigInt);
+        const balanceBigInt = safeBigInt(rawBalance);
+        if (priceBigInt > 0n && balanceBigInt < priceBigInt) {
+          await irysUploader.fund(priceBigInt - balanceBigInt);
         }
 
         const receipt = await irysUploader.upload(encryptedBytes as any, {
@@ -1138,12 +1175,12 @@ export default function App() {
 
       const manifestBytes = TEXT_ENCODER.encode(JSON.stringify(manifest));
       const manifestPrice = await irysUploader.getPrice(manifestBytes.length);
-      const manifestPriceBigInt = BigInt(manifestPrice.toString());
+      const manifestPriceBigInt = safeBigInt(manifestPrice);
       totalCostBigInt += manifestPriceBigInt;
 
-      const currentBalance = BigInt((await irysUploader.getBalance()).toString());
-      if (currentBalance < manifestPriceBigInt) {
-        await irysUploader.fund(manifestPriceBigInt);
+      const currentBalance = safeBigInt(await irysUploader.getBalance());
+      if (manifestPriceBigInt > 0n && currentBalance < manifestPriceBigInt) {
+        await irysUploader.fund(manifestPriceBigInt - currentBalance);
       }
 
       const manifestReceipt = await irysUploader.upload(manifestBytes as any, {
@@ -1245,7 +1282,6 @@ export default function App() {
       if (!totpCode || totpCode.length !== 6) {
         throw new Error('Insira um código 2FA válido de 6 dígitos.');
       }
-      // Gera um Salt local único para o utilizador ao criar a conta
       const generatedSalt =
         'salt_' + Math.random().toString(36).substring(2, 15) + Date.now().toString(36);
       setUserLocalSalt(generatedSalt);
@@ -1295,13 +1331,21 @@ export default function App() {
     }
   };
 
+  // Fees (Taxa Registo + Bot Bounty + Arweave + Principal)
+  const taxaBigInt = isFeeError ? 0n : safeBigInt(taxaCalculada);
+  const bountyBigInt = isBountyError ? 0n : safeBigInt(bountyCalculado);
+  const chainlinkFeeEth = taxaBigInt + bountyBigInt;
+  const arweaveCostBigInt = safeParseEthBigInt(arweaveCostEth);
+  const inheritancePrincipalBigInt = safeParseEthBigInt(valorHerancaInput);
+  const totalUserCostEth = chainlinkFeeEth + arweaveCostBigInt + inheritancePrincipalBigInt;
+
   // ===================== REGISTER / CLAIM =====================
   const handleRegistrarHeranca = (e: React.FormEvent) => {
     e.preventDefault();
     clearMessages();
     try {
       if (!isConnected) throw new Error('Conecte a sua carteira Web3.');
-      if (!taxaCalculada || !bountyCalculado) {
+      if (isFeeLoading || isBountyLoading) {
         throw new Error('A aguardar cálculo do oráculo Chainlink.');
       }
       if (arweaveHashes.length === 0) {
@@ -1309,14 +1353,14 @@ export default function App() {
       }
       if (!kycHashInput.trim()) throw new Error('Insira o identificador KYC.');
 
-      if ((tipoLocalizadorInput === 2 || tipoLocalizadorInput === 3) && !isAddress(receptorInput.trim())) {
+      if (
+        (tipoLocalizadorInput === 2 || tipoLocalizadorInput === 3) &&
+        !isAddress(receptorInput.trim())
+      ) {
         throw new Error('Insira um endereço EVM válido (0x...) para o receptor.');
       }
 
-      const valorExtra = safeParseEthBigInt(valorHerancaInput);
-      const custoObrigatorio = (taxaCalculada as bigint) + (bountyCalculado as bigint);
-      const valorTotalEnvio = custoObrigatorio + valorExtra;
-
+      const valorTotalEnvio = chainlinkFeeEth + inheritancePrincipalBigInt;
       const mainArweaveHash = arweaveHashes[0];
 
       writeContract({
@@ -1372,16 +1416,6 @@ export default function App() {
       setErrorMessage(err?.message || 'Erro ao resgatar herança.');
     }
   };
-
-  // Fees
-  const chainlinkFeeEth =
-    taxaCalculada && bountyCalculado
-      ? (taxaCalculada as bigint) + (bountyCalculado as bigint)
-      : 0n;
-  const arweaveCostBigInt = safeParseEthBigInt(arweaveCostEth);
-  const inheritancePrincipalBigInt = safeParseEthBigInt(valorHerancaInput);
-  const totalUserCostEth = chainlinkFeeEth + arweaveCostBigInt + inheritancePrincipalBigInt;
-
   // ===================== RENDER =====================
   return (
     <div className="min-h-screen bg-slate-950 text-white flex flex-col justify-between p-4 sm:p-6">
@@ -1672,7 +1706,7 @@ export default function App() {
               <h3 className="text-sm font-semibold text-blue-400">🏦 {t.rewonTreasuryLabel}</h3>
               <p className="text-xs text-slate-400 mb-2">{t.rewonTreasuryDesc}</p>
               <p className="text-2xl font-mono text-emerald-400 font-bold">
-                {rewonBalance ? formatEther(rewonBalance as bigint) : '0.0'} ETH
+                {rewonBalance ? formatEther(safeBigInt(rewonBalance)) : '0.0'} ETH
               </p>
             </div>
 
@@ -1822,7 +1856,11 @@ export default function App() {
                 <button
                   type="submit"
                   disabled={
-                    arweaveHashes.length === 0 || isPending || isFeeLoading || isUploading
+                    arweaveHashes.length === 0 ||
+                    isPending ||
+                    isFeeLoading ||
+                    isBountyLoading ||
+                    isUploading
                   }
                   className="w-full py-3 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 font-medium rounded-xl text-sm transition"
                 >
@@ -1896,7 +1934,7 @@ export default function App() {
                     </p>
                     <p>
                       💰 <strong>{t.balanceEth}:</strong>{' '}
-                      {formatEther((dadosHeranca[7] as bigint) || 0n)} ETH
+                      {formatEther(safeBigInt(dadosHeranca[7]))} ETH
                     </p>
                   </div>
                 )}
