@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo,useEffect } from 'react';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
 import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi';
 import {
@@ -1006,6 +1006,13 @@ export default function App() {
     chainId: base.id,
   });
 
+  const { data: oraclePriceRaw } = useReadContract({
+    address: HERANCA_DIGITAL_ADDRESS as `0x${string}`,
+    abi: HERANCA_DIGITAL_ABI,
+    functionName: 'getLatestPrice' as any,
+    chainId: base.id,
+  });
+
   // Hash blindado para submissão on-chain (Ponto 2)
   const formattedKycHash = useMemo(() => {
     if (!kycHashInput.trim()) {
@@ -1094,29 +1101,57 @@ export default function App() {
       const account = accounts?.[0];
       if (!account) throw new Error(t.noWallet);
 
-      const chainIdHex = (await ethProvider.request({ method: 'eth_chainId' })) as string;
-      const chainId = connectedChainId || parseInt(chainIdHex, 16);
+      // Garante que a carteira muda para Base (0x2105 = 8453) antes de instanciar Irys/Viem
+      const currentHex = (await ethProvider.request({ method: 'eth_chainId' })) as string;
+      const currentNumericId = parseInt(currentHex, 16);
 
-      if (chainId !== 8453 && chainId !== 84532) {
-        throw new Error(t.wrongNetwork);
+      if (currentNumericId !== 8453 && connectedChainId !== 8453) {
+        try {
+          await ethProvider.request({
+            method: 'wallet_switchEthereumChain',
+            params: [{ chainId: '0x2105' }],
+          });
+        } catch (switchError: any) {
+          if (switchError?.code === 4902) {
+            await ethProvider.request({
+              method: 'wallet_addEthereumChain',
+              params: [
+                {
+                  chainId: '0x2105',
+                  chainName: 'Base',
+                  nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
+                  rpcUrls: ['https://mainnet.base.org'],
+                  blockExplorerUrls: ['https://basescan.org'],
+                },
+              ],
+            });
+          } else {
+            throw switchError;
+          }
+        }
       }
 
-      const currentChain = chainId === 8453 ? base : baseSepolia;
+      const targetChain = base;
 
       const walletClient = createWalletClient({
         account: account as `0x${string}`,
-        chain: currentChain,
+        chain: targetChain,
         transport: custom(ethProvider),
       });
 
       const publicClient = createPublicClient({
-        chain: currentChain,
+        chain: targetChain,
         transport: custom(ethProvider),
       });
 
-      const irysUploader = await WebUploader(WebEthereum).withAdapter(
+      const uploaderBuilder = WebUploader(WebEthereum).withAdapter(
         ViemV2Adapter(walletClient as any, { publicClient: publicClient as any })
-      );
+      ) as any;
+
+      const irysUploader =
+        typeof uploaderBuilder.withToken === 'function'
+          ? await uploaderBuilder.withToken('base-eth')
+          : await uploaderBuilder;
 
       // Derivação segura protegida por servidor/pepper (Ponto 1)
       const encryptionKey = await deriveEncryptionKey(kycHashInput + userLocalSalt);
@@ -1331,10 +1366,44 @@ export default function App() {
     }
   };
 
-  // Fees (Taxa Registo + Bot Bounty + Arweave + Principal)
+  // Preço ETH/USD para fallback de $1.00 (Admin) + $0.10 (Rewon) + $0.20 (Bounty) = $1.30
+  const [ethUsdPrice, setEthUsdPrice] = useState<number>(3000);
+
+  useEffect(() => {
+    if (oraclePriceRaw) {
+      const parsedOracle = Number(oraclePriceRaw) / 1e8;
+      if (parsedOracle > 0) {
+        setEthUsdPrice(parsedOracle);
+        return;
+      }
+    }
+
+    let active = true;
+    fetch('https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const price = Number(data?.ethereum?.usd);
+        if (active && price > 0) setEthUsdPrice(price);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [oraclePriceRaw]);
+
+  const fallbackChainlinkFeeEth = useMemo(() => {
+    const usdTotalFee = 1.3; // $1.00 Admin + $0.10 Rewon + $0.20 Bounty
+    const safePrice = ethUsdPrice > 0 ? ethUsdPrice : 3000;
+    const ethAmount = usdTotalFee / safePrice;
+    return parseEther(ethAmount.toFixed(8));
+  }, [ethUsdPrice]);
+
+  // Fees (Taxa Admin $1.00 + Taxa Rewon $0.10 + Bounty $0.20 + Arweave + Principal)
   const taxaBigInt = isFeeError ? 0n : safeBigInt(taxaCalculada);
   const bountyBigInt = isBountyError ? 0n : safeBigInt(bountyCalculado);
-  const chainlinkFeeEth = taxaBigInt + bountyBigInt;
+  const contractChainlinkFeeEth = taxaBigInt + bountyBigInt;
+  const chainlinkFeeEth =
+    contractChainlinkFeeEth > 0n ? contractChainlinkFeeEth : fallbackChainlinkFeeEth;
   const arweaveCostBigInt = safeParseEthBigInt(arweaveCostEth);
   const inheritancePrincipalBigInt = safeParseEthBigInt(valorHerancaInput);
   const totalUserCostEth = chainlinkFeeEth + arweaveCostBigInt + inheritancePrincipalBigInt;
@@ -1837,7 +1906,14 @@ export default function App() {
                   <p className="font-semibold text-blue-400">{t.feeBreakdownTitle}</p>
                   <div className="flex justify-between text-slate-300">
                     <span>{t.feeChainlink}</span>
-                    <span className="font-mono">{formatEther(chainlinkFeeEth)} ETH</span>
+                    <span className="font-mono text-right">
+                      {formatEther(chainlinkFeeEth)} ETH
+                      <span className="block text-[10px] text-slate-400">
+                        {contractChainlinkFeeEth > 0n
+                          ? `~$${(Number(formatEther(contractChainlinkFeeEth)) * ethUsdPrice).toFixed(2)}`
+                          : '~$1.30 ($1.00 + $0.10 + $0.20)'}
+                      </span>
+                    </span>
                   </div>
                   <div className="flex justify-between text-slate-300">
                     <span>{t.feeArweave}</span>
