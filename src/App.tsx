@@ -11,6 +11,7 @@ import {
   createPublicClient,
   custom,
   isAddress,
+  http,
 } from 'viem';
 import { base, baseSepolia } from 'viem/chains';
 import { WebUploader } from '@irys/web-upload';
@@ -1075,6 +1076,45 @@ export default function App() {
     }
   };
 
+  const ensureBaseChainInProvider = async (ethProvider: any) => {
+    let currentHex = (await ethProvider.request({ method: 'eth_chainId' })) as string;
+    if (parseInt(currentHex, 16) !== 8453) {
+      try {
+        await ethProvider.request({
+          method: 'wallet_switchEthereumChain',
+          params: [{ chainId: '0x2105' }],
+        });
+      } catch (switchError: any) {
+        if (switchError?.code === 4902) {
+          await ethProvider.request({
+            method: 'wallet_addEthereumChain',
+            params: [
+              {
+                chainId: '0x2105',
+                chainName: 'Base',
+                nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
+                rpcUrls: ['https://mainnet.base.org'],
+                blockExplorerUrls: ['https://basescan.org'],
+              },
+            ],
+          });
+        } else {
+          throw switchError;
+        }
+      }
+
+      // Pequena pausa para provedores mobile atualizarem o chainId após troca
+      await new Promise((r) => setTimeout(r, 350));
+      currentHex = (await ethProvider.request({ method: 'eth_chainId' })) as string;
+    }
+
+    if (parseInt(currentHex, 16) !== 8453) {
+      throw new Error(
+        'A carteira não confirmou a rede Base (ID 8453). Selecione Base na carteira e tente novamente.'
+      );
+    }
+  };
+
   // ===================== UPLOAD ENCRIPTADO PROTEGIDO (PONTO 1) =====================
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const filesList = e.target.files;
@@ -1101,47 +1141,18 @@ export default function App() {
       const account = accounts?.[0];
       if (!account) throw new Error(t.noWallet);
 
-      // Garante que a carteira muda para Base (0x2105 = 8453) antes de instanciar Irys/Viem
-      const currentHex = (await ethProvider.request({ method: 'eth_chainId' })) as string;
-      const currentNumericId = parseInt(currentHex, 16);
-
-      if (currentNumericId !== 8453 && connectedChainId !== 8453) {
-        try {
-          await ethProvider.request({
-            method: 'wallet_switchEthereumChain',
-            params: [{ chainId: '0x2105' }],
-          });
-        } catch (switchError: any) {
-          if (switchError?.code === 4902) {
-            await ethProvider.request({
-              method: 'wallet_addEthereumChain',
-              params: [
-                {
-                  chainId: '0x2105',
-                  chainName: 'Base',
-                  nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
-                  rpcUrls: ['https://mainnet.base.org'],
-                  blockExplorerUrls: ['https://basescan.org'],
-                },
-              ],
-            });
-          } else {
-            throw switchError;
-          }
-        }
-      }
-
-      const targetChain = base;
+      // Garante rede Base (8453 / 0x2105) antes de criar clientes Viem e uploader Irys
+      await ensureBaseChainInProvider(ethProvider);
 
       const walletClient = createWalletClient({
         account: account as `0x${string}`,
-        chain: targetChain,
+        chain: base,
         transport: custom(ethProvider),
       });
 
       const publicClient = createPublicClient({
-        chain: targetChain,
-        transport: custom(ethProvider),
+        chain: base,
+        transport: http('https://mainnet.base.org'),
       });
 
       const uploaderBuilder = WebUploader(WebEthereum).withAdapter(
@@ -1409,7 +1420,7 @@ export default function App() {
   const totalUserCostEth = chainlinkFeeEth + arweaveCostBigInt + inheritancePrincipalBigInt;
 
   // ===================== REGISTER / CLAIM =====================
-  const handleRegistrarHeranca = (e: React.FormEvent) => {
+  const handleRegistrarHeranca = async (e: React.FormEvent) => {
     e.preventDefault();
     clearMessages();
     try {
@@ -1429,6 +1440,11 @@ export default function App() {
         throw new Error('Insira um endereço EVM válido (0x...) para o receptor.');
       }
 
+      const ethProvider = (window as any).ethereum;
+      if (ethProvider && connectedChainId !== 8453) {
+        await ensureBaseChainInProvider(ethProvider);
+      }
+
       const valorTotalEnvio = chainlinkFeeEth + inheritancePrincipalBigInt;
       const mainArweaveHash = arweaveHashes[0];
 
@@ -1436,6 +1452,7 @@ export default function App() {
         address: HERANCA_DIGITAL_ADDRESS as `0x${string}`,
         abi: HERANCA_DIGITAL_ABI,
         functionName: 'registrarMensagem',
+        chainId: base.id,
         args: [
           formattedKycHash,
           mainArweaveHash,
@@ -1475,6 +1492,7 @@ export default function App() {
         address: HERANCA_DIGITAL_ADDRESS as `0x${string}`,
         abi: HERANCA_DIGITAL_ABI,
         functionName: 'resgatarHeranca',
+        chainId: base.id,
         args: [
           formattedQueryKycHash,
           signatureInput ? (signatureInput.trim() as `0x${string}`) : '0x',
